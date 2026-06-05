@@ -22,8 +22,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
+
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 
 
 ONTOLOGY_VALUE_TYPES = {
@@ -612,6 +618,173 @@ def parse_model_json(path: Path) -> dict[str, Any]:
     return inventory
 
 
+def parse_tabular_editor_folder(path: Path) -> dict[str, Any]:
+    """Parse a Tabular Editor 2.x 'Save to Folder' model directory.
+
+    Expected structure:
+        path/
+            database.json           (model metadata, compatibilityLevel)
+            tables/
+                <TableName>/
+                    <TableName>.json  (table def with relationships in annotations)
+                    columns/
+                        <Col>.json
+                    measures/
+                        <Measure>.json
+                    partitions/
+                        <Partition>.json
+                    hierarchies/
+                        <Hierarchy>.json
+    """
+    db_path = path / "database.json"
+    if not db_path.exists():
+        raise FileNotFoundError(f"No database.json found in {path}. Not a Tabular Editor folder.")
+
+    db = load_json(db_path)
+    model_name = db.get("name") or path.name
+    inventory = make_inventory("tabular-editor-folder", str(path))
+    inventory["model_name"] = model_name
+
+    tables_dir = path / "tables"
+    if not tables_dir.is_dir():
+        raise FileNotFoundError(f"No tables/ directory found in {path}")
+
+    for table_dir in sorted(tables_dir.iterdir()):
+        if not table_dir.is_dir():
+            continue
+
+        table_json_path = table_dir / f"{table_dir.name}.json"
+        if not table_json_path.exists():
+            continue
+
+        table_def = load_json(table_json_path)
+        parsed_table: dict[str, Any] = {
+            "name": table_def.get("name", table_dir.name),
+            "is_hidden": bool(table_def.get("isHidden", False)),
+            "columns": [],
+            "calculated_columns": [],
+            "measures": [],
+            "hierarchies": [],
+            "partitions": [],
+            "annotations": {},
+            "source_path": str(table_json_path),
+        }
+
+        # Parse columns
+        columns_dir = table_dir / "columns"
+        if columns_dir.is_dir():
+            for col_file in sorted(columns_dir.glob("*.json")):
+                col_def = load_json(col_file)
+                parsed_column = {
+                    "name": col_def.get("name"),
+                    "data_type": col_def.get("dataType", "string"),
+                    "source_column": col_def.get("sourceColumn") or col_def.get("name"),
+                    "is_hidden": bool(col_def.get("isHidden", False)),
+                    "is_calculated": col_def.get("type") in ("calculated", "calculatedTableColumn") or bool(col_def.get("expression")),
+                    "expression": col_def.get("expression") if col_def.get("type") in ("calculated", "calculatedTableColumn") else None,
+                    "format_string": col_def.get("formatString"),
+                    "summarize_by": col_def.get("summarizeBy"),
+                    "annotations": {},
+                }
+                if parsed_column["is_calculated"]:
+                    parsed_table["calculated_columns"].append(parsed_column)
+                else:
+                    parsed_table["columns"].append(parsed_column)
+
+        # Parse measures
+        measures_dir = table_dir / "measures"
+        if measures_dir.is_dir():
+            for meas_file in sorted(measures_dir.glob("*.json")):
+                meas_def = load_json(meas_file)
+                expression = meas_def.get("expression")
+                if isinstance(expression, list):
+                    expression = "\n".join(expression)
+                parsed_table["measures"].append({
+                    "name": meas_def.get("name"),
+                    "expression": expression,
+                    "format_string": meas_def.get("formatString"),
+                    "is_hidden": bool(meas_def.get("isHidden", False)),
+                    "display_folder": meas_def.get("displayFolder"),
+                    "annotations": {},
+                })
+
+        # Parse partitions
+        partitions_dir = table_dir / "partitions"
+        if partitions_dir.is_dir():
+            for part_file in sorted(partitions_dir.glob("*.json")):
+                part_def = load_json(part_file)
+                source = part_def.get("source") or {}
+                source_table_name = (
+                    source.get("entityName")
+                    or source.get("table")
+                    or part_def.get("name")
+                    or table_dir.name
+                )
+                # M expression partitions: redact query, use table name as source
+                source_type = source.get("type")
+                if source_type == "m" and not source.get("entityName") and not source.get("table"):
+                    source_table_name = table_dir.name
+                    inventory["warnings"].append(
+                        f"{table_dir.name}: partition uses an M expression source; "
+                        f"source table defaulted to '{source_table_name}'."
+                    )
+                parsed_table["partitions"].append({
+                    "name": part_def.get("name"),
+                    "kind": source_type or "entity",
+                    "mode": part_def.get("mode"),
+                    "source_table_name": source_table_name,
+                    "expression_source": None,
+                    "source_type": "LakehouseTable",
+                })
+
+        # Parse hierarchies
+        hierarchies_dir = table_dir / "hierarchies"
+        if hierarchies_dir.is_dir():
+            for hier_file in sorted(hierarchies_dir.glob("*.json")):
+                hier_def = load_json(hier_file)
+                levels = [level.get("name") for level in hier_def.get("levels", [])]
+                parsed_table["hierarchies"].append({
+                    "name": hier_def.get("name"),
+                    "is_hidden": bool(hier_def.get("isHidden", False)),
+                    "levels": levels,
+                })
+
+        # Extract relationships from TabularEditor_Relationships annotation
+        for ann in table_def.get("annotations", []):
+            if ann.get("name") == "TabularEditor_Relationships":
+                raw_value = ann.get("value", "[]")
+                if isinstance(raw_value, list):
+                    json_str = "".join(raw_value)
+                else:
+                    json_str = raw_value
+                try:
+                    rels_data = json.loads(json_str)
+                except (json.JSONDecodeError, TypeError):
+                    rels_data = []
+                for rel in rels_data:
+                    from_col = rel.get("fromColumn", "")
+                    to_col = rel.get("toColumn", "")
+                    from_table = rel.get("fromTable", table_dir.name)
+                    to_table = rel.get("toTable", "")
+                    inventory["relationships"].append({
+                        "name": deterministic_id("relationship", from_table, from_col, to_table, to_col),
+                        "id": deterministic_id("relationship", from_table, from_col, to_table, to_col),
+                        "from_table": from_table,
+                        "from_columns": [from_col],
+                        "to_table": to_table,
+                        "to_columns": [to_col],
+                        "is_active": rel.get("isActive", True),
+                        "cross_filtering_behavior": rel.get("crossFilteringBehavior"),
+                        "from_cardinality": rel.get("fromCardinality"),
+                        "to_cardinality": rel.get("toCardinality"),
+                        "source": "tabular-editor-annotation",
+                    })
+
+        inventory["tables"].append(parsed_table)
+
+    return inventory
+
+
 def extract_pbix_to_tmdl(pbix_path: Path, output_dir: Path, pbi_tools_path: str | None = None) -> Path:
     tool = pbi_tools_path or shutil.which("pbi-tools") or shutil.which("pbi-tools.exe")
     if not tool:
@@ -640,9 +813,9 @@ def extract_pbix_to_tmdl(pbix_path: Path, output_dir: Path, pbi_tools_path: str 
 
 
 def load_inventory_from_args(args: argparse.Namespace) -> dict[str, Any]:
-    supplied = [bool(args.tmdl_dir), bool(args.pbix), bool(args.model_json), bool(args.inventory)]
+    supplied = [bool(args.tmdl_dir), bool(args.pbix), bool(args.model_json), bool(args.inventory), bool(args.te_folder)]
     if sum(supplied) != 1:
-        raise ValueError("Specify exactly one input: --tmdl-dir, --pbix, --model-json, or --inventory")
+        raise ValueError("Specify exactly one input: --tmdl-dir, --pbix, --model-json, --te-folder, or --inventory")
 
     if args.inventory:
         return load_json(Path(args.inventory))
@@ -650,6 +823,8 @@ def load_inventory_from_args(args: argparse.Namespace) -> dict[str, Any]:
         return parse_model_json(Path(args.model_json))
     if args.tmdl_dir:
         return parse_tmdl_model(Path(args.tmdl_dir))
+    if args.te_folder:
+        return parse_tabular_editor_folder(Path(args.te_folder))
     output_dir = Path(args.output_dir)
     tmdl_dir = extract_pbix_to_tmdl(Path(args.pbix), output_dir, args.pbi_tools)
     inventory = parse_tmdl_model(tmdl_dir)
@@ -728,9 +903,12 @@ def candidate_key_columns(table: dict[str, Any], relationships: list[dict[str, A
     id_columns = [name for name in column_names if name.lower().endswith("_id")]
     if len(id_columns) == 1:
         return [id_columns[0]], warnings
-    if column_names:
-        warnings.append(f"{table_name}: no obvious key column; defaulted to first column {column_names[0]!r}")
-        return [column_names[0]], warnings
+    # Prefer visible (non-hidden) columns for the first-column fallback
+    visible_columns = [str(col["name"]) for col in table.get("columns", []) if col.get("name") and not col.get("is_hidden")]
+    fallback_list = visible_columns or column_names
+    if fallback_list:
+        warnings.append(f"{table_name}: no obvious key column; defaulted to first column {fallback_list[0]!r}")
+        return [fallback_list[0]], warnings
     warnings.append(f"{table_name}: no physical columns available for key inference")
     return [], warnings
 
@@ -815,6 +993,63 @@ def load_overrides(path: str | None) -> dict[str, Any]:
     return overrides
 
 
+def load_data_dictionary(path: Path | None) -> dict[str, dict[str, Any]]:
+    """Load a data_dictionary.yaml and return a lookup by metric/column name."""
+    if not path or not path.exists():
+        return {}
+    if yaml is None:
+        return {}
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not data or not isinstance(data.get("metrics"), list):
+        return {}
+    lookup: dict[str, dict[str, Any]] = {}
+    for entry in data["metrics"]:
+        name = entry.get("name", "").strip()
+        if name:
+            lookup[name] = {
+                "business_definition": (entry.get("business_definition") or "").strip(),
+                "alternate_names": entry.get("alternate_names") or [],
+                "owning_team": (entry.get("owning_team") or "").strip(),
+                "last_validated": (entry.get("last_validated") or "").strip(),
+            }
+    return lookup
+
+
+def find_data_dictionary(source_path: str | None) -> Path | None:
+    """Auto-detect data_dictionary.yaml near the model source."""
+    if not source_path:
+        return None
+    source = Path(source_path)
+    # Look in docs/ subfolder, same folder, or parent
+    candidates = [
+        source / "docs" / "data_dictionary.yaml",
+        source / "data_dictionary.yaml",
+        source.parent / "docs" / "data_dictionary.yaml",
+        source.parent / "data_dictionary.yaml",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def enrich_spec_with_dictionary(spec: dict[str, Any], dictionary: dict[str, dict[str, Any]]) -> int:
+    """Add business definitions from data dictionary to spec attributes. Returns count of enriched attrs."""
+    if not dictionary:
+        return 0
+    enriched = 0
+    for entity in spec.get("entities", []):
+        for attr in entity.get("attributes", []):
+            name = attr.get("name", "")
+            entry = dictionary.get(name)
+            if entry and entry["business_definition"]:
+                attr["description"] = entry["business_definition"]
+                if entry["alternate_names"]:
+                    attr["alternate_names"] = entry["alternate_names"]
+                enriched += 1
+    return enriched
+
+
 def build_ontology_spec(
     inventory: dict[str, Any],
     ontology_name: str | None,
@@ -885,6 +1120,27 @@ def build_ontology_spec(
         entity_name = table_override.get("entity_name") or table_to_entity_name(table_name)
         source_table_name = table_override.get("source_table_name") or binding["source_table_name"]
         attributes = build_entity_attributes(table, spec["warnings"])
+
+        # Ensure key and display columns are bindable attributes even if hidden
+        existing_attr_names = {attr["name"] for attr in attributes}
+        must_include = set(key_columns)
+        if display_column:
+            must_include.add(display_column)
+        for col in table.get("columns", []):
+            col_name = str(col.get("name", ""))
+            if col_name in must_include and col_name not in existing_attr_names:
+                value_type, warning = ontology_type_from_model_type(col.get("data_type"))
+                if warning:
+                    spec["warnings"].append(f"{table_name}.{col_name}: {warning}")
+                attributes.append({
+                    "name": col_name,
+                    "source_column": str(col.get("source_column") or col_name),
+                    "data_type": col.get("data_type"),
+                    "value_type": value_type,
+                    "id": deterministic_id("property", table_name, col_name),
+                    "format_string": col.get("format_string"),
+                    "summarize_by": col.get("summarize_by"),
+                })
 
         entity = {
             "id": table_override.get("id") or deterministic_id("entity", entity_name),
@@ -959,9 +1215,13 @@ def build_ontology_spec(
             )
             continue
 
-        forward_source_key_columns = list(from_entity["key_columns"])
-        forward_target_key_columns = list(rel.get("from_columns", []))
-        inverse_source_key_columns = list(rel.get("from_columns", []))
+        # Ontology relationship key column rules:
+        # - source_key_columns = FK column(s) on the source (from/many-side) entity
+        # - target_key_columns = the target entity's declared key (MUST match entity key)
+        # TMDL: from_table=many-side (has FK), to_table=one-side (has PK)
+        forward_source_key_columns = list(rel.get("from_columns", []))
+        forward_target_key_columns = list(to_entity["key_columns"])
+        inverse_source_key_columns = list(rel.get("to_columns", []) or to_entity["key_columns"])
         inverse_target_key_columns = list(from_entity["key_columns"])
         context_table = str(rel.get("from_table"))
 
@@ -1027,6 +1287,15 @@ def validate_spec_for_deploy(spec: dict[str, Any], allow_unreviewed: bool = Fals
         for key_col in entity.get("key_columns", []):
             if key_col not in attr_by_name:
                 errors.append(f"Entity {entity['entity_name']} key column {key_col!r} is not a bindable attribute")
+            else:
+                # Graph constraint: physical key column must be String or BigInt
+                key_type = attr_by_name[key_col].get("value_type", "")
+                if key_type in ("DateTime", "Double"):
+                    errors.append(
+                        f"Entity {entity['entity_name']} key column {key_col!r} has type {key_type}. "
+                        f"Graph requires physical String or Integer keys. "
+                        f"Add a derived string column to the lakehouse and use it as the key instead."
+                    )
         display = entity.get("display_column")
         if display and display not in attr_by_name:
             errors.append(f"Entity {entity['entity_name']} display column {display!r} is not a bindable attribute")
@@ -1040,6 +1309,33 @@ def validate_spec_for_deploy(spec: dict[str, Any], allow_unreviewed: bool = Fals
             errors.append(f"Relationship {rel['name']} target entity {rel.get('target_entity')!r} is not included")
         if rel.get("requires_review") and not allow_unreviewed:
             errors.append(f"Relationship {rel['name']} still requires review: {rel.get('review_reason')}")
+
+        # Graph constraint: target_key_columns must match target entity's declared key
+        target_entity = entities.get(rel.get("target_entity"))
+        if target_entity:
+            target_keys = set(target_entity.get("key_columns", []))
+            rel_target_keys = set(rel.get("target_key_columns", []))
+            if rel_target_keys and target_keys and rel_target_keys != target_keys:
+                errors.append(
+                    f"Relationship {rel['name']} target_key_columns {list(rel_target_keys)} "
+                    f"does not match target entity {rel['target_entity']} key {list(target_keys)}. "
+                    f"Graph will silently cancel."
+                )
+
+        # Graph constraint: all relationship columns must be declared as entity attributes
+        for side in ("source", "target"):
+            entity = entities.get(rel.get(f"{side}_entity"))
+            if not entity:
+                continue
+            attr_names = {attr["name"] for attr in entity.get("attributes", [])}
+            for col in rel.get(f"{side}_key_columns", []):
+                if col not in attr_names:
+                    errors.append(
+                        f"Relationship {rel['name']} {side}_key_columns references '{col}' "
+                        f"which is not declared as an attribute of {entity['entity_name']}. "
+                        f"Graph will silently cancel."
+                    )
+
         for side in ("source", "target"):
             entity = entities.get(rel.get(f"{side}_entity"))
             if not entity:
@@ -1055,7 +1351,7 @@ def validate_spec_for_deploy(spec: dict[str, Any], allow_unreviewed: bool = Fals
 
 
 def to_base64(obj: Any) -> str:
-    return base64.b64encode(json.dumps(obj, separators=(",", ":")).encode("utf-8")).decode("utf-8")
+    return base64.b64encode(json.dumps(obj).encode("utf-8")).decode("utf-8")
 
 
 def schema_overlay_attributes(
@@ -1082,6 +1378,84 @@ def schema_overlay_attributes(
     return attributes
 
 
+def normalize_spec(spec: dict[str, Any]) -> None:
+    """Normalize an ontology spec in place, fixing common field-name variants.
+
+    Addresses:
+    - Entities using ``entity_id`` instead of ``id``
+    - Entities missing a ``binding`` dict
+    - Attributes missing ``id`` or ``value_type``
+    - Relationships using ``relationship_id`` instead of ``id``
+    - Relationships missing ``key`` or ``context_table``
+    - Duplicate relationship IDs
+    """
+    entity_lookup = {e["entity_name"]: e for e in spec.get("entities", [])}
+
+    for entity in spec.get("entities", []):
+        # Fix entity-level id
+        if "id" not in entity:
+            if "entity_id" in entity:
+                entity["id"] = str(entity.pop("entity_id"))
+            else:
+                entity["id"] = deterministic_id("entity", entity["entity_name"])
+        else:
+            entity["id"] = str(entity["id"])
+
+        # Ensure binding exists
+        if "binding" not in entity:
+            entity["binding"] = {"source_type": "LakehouseTable", "mode": "import"}
+
+        # Fix attributes
+        for attr in entity.get("attributes", []):
+            if "id" not in attr:
+                attr["id"] = deterministic_id(entity["entity_name"], attr["name"])
+            else:
+                attr["id"] = str(attr["id"])
+            if "value_type" not in attr or attr["value_type"] not in ONTOLOGY_VALUE_TYPES:
+                ontology_type, _ = ontology_type_from_model_type(attr.get("data_type"))
+                attr["value_type"] = ontology_type
+
+    # Fix relationships
+    for rel in spec.get("relationships", []):
+        if "id" not in rel:
+            if "relationship_id" in rel:
+                rel["id"] = str(rel.pop("relationship_id"))
+            else:
+                rel["id"] = deterministic_id("rel", rel.get("name", ""))
+        else:
+            rel["id"] = str(rel["id"])
+        if "key" not in rel:
+            rel["key"] = "|".join([
+                rel.get("source_entity", ""),
+                rel.get("target_entity", ""),
+                rel.get("name", ""),
+            ])
+        if "context_table" not in rel:
+            src = entity_lookup.get(rel.get("source_entity"))
+            if src:
+                rel["context_table"] = src["source_table_name"]
+
+    # De-duplicate relationship IDs
+    seen_ids: set[str] = set()
+    for rel in spec.get("relationships", []):
+        if rel["id"] in seen_ids:
+            rel["id"] = deterministic_id("rel", rel["key"])
+        seen_ids.add(rel["id"])
+
+    # De-duplicate relationship names (API requires globally unique names)
+    from collections import Counter
+    rel_names = [re.sub(r"\s+", "_", r.get("name", "").strip().lower()) for r in spec.get("relationships", [])]
+    duplicate_names = {n for n, count in Counter(rel_names).items() if count > 1}
+    if duplicate_names:
+        for rel in spec.get("relationships", []):
+            canonical = re.sub(r"\s+", "_", rel.get("name", "").strip().lower())
+            if canonical in duplicate_names:
+                # Prefix with snake_case source entity to make unique
+                src = rel.get("source_entity", "")
+                snake_src = re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", src).lower()
+                rel["name"] = f"{snake_src}_{rel['name']}"
+
+
 def build_definition_parts(
     spec: dict[str, Any],
     workspace_id: str,
@@ -1089,13 +1463,17 @@ def build_definition_parts(
     schema_by_table: dict[str, dict[str, str]] | None = None,
     allow_unreviewed: bool = False,
     inline_base64: bool = True,
+    source_schema: str | None = None,
 ) -> list[dict[str, Any]]:
+    normalize_spec(spec)
     errors = validate_spec_for_deploy(spec, allow_unreviewed=allow_unreviewed)
     if errors:
         raise ValueError("Ontology spec is not deployable:\n" + "\n".join(f"- {error}" for error in errors))
 
     namespace = spec.get("namespace") or "usertypes"
-    parts: list[dict[str, Any]] = [{"path": "definition.json", "payload": {}, "payloadType": "InlineJson"}]
+    parts: list[dict[str, Any]] = [
+        {"path": "definition.json", "payload": {}, "payloadType": "InlineJson"},
+    ]
     entity_ids: dict[str, str] = {}
     key_property_ids: dict[str, list[str]] = {}
     property_ids: dict[tuple[str, str], str] = {}
@@ -1109,33 +1487,41 @@ def build_definition_parts(
         attr_by_name = {attr["name"]: attr for attr in attributes}
 
         properties = []
+        key_col_set = set(entity.get("key_columns", []))
         for attr in attributes:
             prop_id = attr["id"]
+            prop_name = attr.get("source_column") or attr["name"]
+            if prop_name and prop_name[0].isdigit():
+                prop_name = "col_" + prop_name
+            # entityIdParts must reference String properties
+            value_type = attr["value_type"]
+            if attr["name"] in key_col_set and value_type != "String":
+                value_type = "String"
             property_ids[(entity_name, attr["name"])] = prop_id
-            properties.append(
-                {
-                    "id": prop_id,
-                    "name": attr["name"],
-                    "redefines": None,
-                    "baseTypeNamespaceType": None,
-                    "valueType": attr["value_type"],
-                }
-            )
+            prop_def: dict[str, Any] = {
+                "id": prop_id,
+                "name": prop_name,
+                "redefines": None,
+                "baseTypeNamespaceType": None,
+                "valueType": value_type,
+            }
+            properties.append(prop_def)
 
         key_ids = [attr_by_name[key_col]["id"] for key_col in entity["key_columns"]]
         key_property_ids[entity_name] = key_ids
         display_column = entity.get("display_column") or entity["key_columns"][0]
-        entity_def = {
+        entity_def: dict[str, Any] = {
             "id": entity_id,
             "namespace": namespace,
             "baseEntityTypeId": None,
             "name": entity_name,
             "entityIdParts": key_ids,
-            "displayNamePropertyId": attr_by_name[display_column]["id"],
+            "displayNamePropertyId": attr_by_name.get(display_column, {}).get("id"),
             "namespaceType": "Custom",
             "visibility": "Visible",
             "properties": properties,
             "timeseriesProperties": [],
+            "untypedProperties": [],
         }
         parts.append(
             {
@@ -1145,7 +1531,7 @@ def build_definition_parts(
             }
         )
 
-        binding_id = deterministic_id("binding", entity_name, entity["source_table_name"])
+        binding_id = str(uuid.uuid4())
         data_binding = {
             "id": binding_id,
             "dataBindingConfiguration": {
@@ -1162,6 +1548,7 @@ def build_definition_parts(
                     "workspaceId": workspace_id,
                     "itemId": item_id,
                     "sourceTableName": entity["source_table_name"],
+                    "sourceSchema": source_schema,
                 },
             },
         }
@@ -1194,10 +1581,15 @@ def build_definition_parts(
         rel_id = rel["id"]
         source_entity = rel["source_entity"]
         target_entity = rel["target_entity"]
-        rel_def = {
+        rel_name = re.sub(r"\s+", "_", rel["name"].strip().lower())
+        # Ensure valid identifier
+        rel_name = re.sub(r"[^a-zA-Z0-9_]", "_", rel_name)
+        if rel_name and not rel_name[0].isalpha():
+            rel_name = "rel_" + rel_name
+        rel_def: dict[str, Any] = {
             "namespace": namespace,
             "id": rel_id,
-            "name": rel["name"],
+            "name": rel_name,
             "namespaceType": "Custom",
             "source": {"entityTypeId": entity_ids[source_entity]},
             "target": {"entityTypeId": entity_ids[target_entity]},
@@ -1210,7 +1602,7 @@ def build_definition_parts(
             }
         )
 
-        contextualization_id = deterministic_id("contextualization", rel["key"], rel["name"])
+        contextualization_id = str(uuid.uuid4())
         source_bindings = [
             {"sourceColumnName": col, "targetPropertyId": key_property_ids[source_entity][idx]}
             for idx, col in enumerate(rel["source_key_columns"])
@@ -1225,6 +1617,7 @@ def build_definition_parts(
                 "workspaceId": workspace_id,
                 "itemId": item_id,
                 "sourceTableName": rel["context_table"],
+                "sourceSchema": source_schema,
                 "sourceType": "LakehouseTable",
             },
             "sourceKeyRefBindings": source_bindings,
@@ -1402,6 +1795,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     input_group.add_argument("--tmdl-dir", help="Path to a PBIP .SemanticModel folder or its definition folder.")
     input_group.add_argument("--pbix", help="Path to a PBIX file. Requires pbi-tools for extraction.")
     input_group.add_argument("--model-json", help="Path to TOM/TMSL/model.bim JSON.")
+    input_group.add_argument("--te-folder", help="Path to a Tabular Editor 'Save to Folder' model directory (contains database.json).")
     input_group.add_argument("--inventory", help="Path to a pre-exported semantic_model_inventory.json.")
     parser.add_argument("--output-dir", required=True, help="Directory for generated ontology assets.")
     parser.add_argument("--ontology-name", help="Fabric ontology display name.")
@@ -1409,6 +1803,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--pbi-tools", help="Explicit path to pbi-tools executable for PBIX extraction.")
     parser.add_argument("--include-hidden", action="store_true", help="Include hidden tables unless overrides exclude them.")
     parser.add_argument("--include-technical", action="store_true", help="Include date/technical utility tables.")
+    parser.add_argument("--data-dictionary", help="Path to data_dictionary.yaml with business definitions. Auto-detected if present near model source.")
     return parser.parse_args(argv)
 
 
@@ -1426,6 +1821,17 @@ def main(argv: list[str] | None = None) -> int:
         include_hidden=args.include_hidden,
         include_technical=args.include_technical,
     )
+
+    # Enrich with data dictionary if available
+    dict_path = Path(args.data_dictionary) if args.data_dictionary else find_data_dictionary(
+        inventory.get("source", {}).get("path")
+    )
+    dictionary = load_data_dictionary(dict_path)
+    if dictionary:
+        enriched_count = enrich_spec_with_dictionary(spec, dictionary)
+        spec["data_dictionary_source"] = str(dict_path)
+        print(f"Data dictionary: enriched {enriched_count} attributes with business definitions from {dict_path.name}")
+
     write_outputs(output_dir, inventory, spec)
     print(f"Wrote ontology assets to {output_dir}")
     if spec.get("review_required"):
